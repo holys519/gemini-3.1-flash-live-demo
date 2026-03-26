@@ -1,0 +1,136 @@
+import asyncio
+import json
+import logging
+import os
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from gemini_live import GeminiLive
+
+# Load environment variables
+load_dotenv()
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("gemini_live").setLevel(logging.DEBUG)
+logging.getLogger(__name__).setLevel(logging.DEBUG)
+logger = logging.getLogger(__name__)
+
+# Configuration
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+MODEL = os.getenv("MODEL", "gemini-3.1-flash-live-preview")
+
+# Initialize FastAPI
+app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Serve static files
+app.mount("/static", StaticFiles(directory="frontend"), name="static")
+
+
+@app.get("/")
+async def root():
+    return FileResponse("frontend/index.html")
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    """WebSocket endpoint for Gemini Live."""
+    await websocket.accept()
+
+    logger.info("WebSocket connection accepted")
+
+    audio_input_queue = asyncio.Queue()
+    text_input_queue = asyncio.Queue()
+
+    async def audio_output_callback(data):
+        await websocket.send_bytes(data)
+
+    async def audio_interrupt_callback():
+        pass
+
+    gemini_client = GeminiLive(
+        api_key=GEMINI_API_KEY, model=MODEL, input_sample_rate=16000
+    )
+
+    async def receive_from_client():
+        try:
+            while True:
+                message = await websocket.receive()
+
+                if message.get("bytes"):
+                    await audio_input_queue.put(message["bytes"])
+                elif message.get("text"):
+                    text = message["text"]
+                    try:
+                        payload = json.loads(text)
+                        if isinstance(payload, dict) and payload.get("type") == "language_change":
+                            logger.info(f"Language change requested: {payload.get('language')}")
+                            # Language changes are handled via text instruction
+                            lang = payload.get("language", "ja")
+                            lang_names = {
+                                "ja": "日本語",
+                                "en": "English",
+                                "zh": "中文",
+                                "pt": "Português",
+                                "ko": "한국어",
+                                "vi": "Tiếng Việt",
+                                "es": "Español",
+                            }
+                            lang_name = lang_names.get(lang, lang)
+                            await text_input_queue.put(
+                                f"System instruction: From now on, respond only in {lang_name}. "
+                                f"Briefly acknowledge the language change in {lang_name}."
+                            )
+                            continue
+                    except json.JSONDecodeError:
+                        pass
+
+                    await text_input_queue.put(text)
+        except WebSocketDisconnect:
+            logger.info("WebSocket disconnected")
+        except Exception as e:
+            logger.error(f"Error receiving from client: {e}")
+
+    receive_task = asyncio.create_task(receive_from_client())
+
+    async def run_session():
+        async for event in gemini_client.start_session(
+            audio_input_queue=audio_input_queue,
+            text_input_queue=text_input_queue,
+            audio_output_callback=audio_output_callback,
+            audio_interrupt_callback=audio_interrupt_callback,
+        ):
+            if event:
+                await websocket.send_json(event)
+
+    try:
+        await run_session()
+    except Exception as e:
+        import traceback
+        logger.error(
+            f"Error in Gemini session: {type(e).__name__}: {e}\n{traceback.format_exc()}"
+        )
+    finally:
+        receive_task.cancel()
+        try:
+            await websocket.close()
+        except:
+            pass
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", 8000))
+    uvicorn.run(app, host="localhost", port=port)
